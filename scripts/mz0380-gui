@@ -1,0 +1,1044 @@
+#!/usr/bin/env python3
+# mz0380-gui — driver management GUI for the Elgato 4K60 Pro MK.1 (mz0380).
+#
+# Copyright (c) 2025-2026 Nakildias <nakildiaspro@gmail.com>
+#
+# Launched by `mz0380-cli --gui` / `-g`, or as `capture-card-gui`. Pure Qt UI
+# (no console panel). Load/unload elevate via pkexec (the desktop's own polkit
+# dialog — no controlling terminal needed, which is what lets this run from a
+# plain .desktop launcher), falling back to sudo -n/-v where pkexec is
+# unavailable. Update, debug, dump, rebuild and remove run mz0380-cli.
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import os
+import re
+import sys
+import glob
+import pwd
+import shutil
+import subprocess
+import time
+
+_HAVE_PKEXEC = shutil.which("pkexec") is not None
+
+
+def elevate(argv, user=None):
+    """Prefix argv for privileged execution: pkexec if available, else sudo -n."""
+    if _HAVE_PKEXEC:
+        cmd = ["pkexec"]
+        if user:
+            cmd += ["--user", user]
+        return cmd + list(argv)
+    cmd = ["sudo", "-n"]
+    if user:
+        cmd += ["-u", user]
+    return cmd + list(argv)
+
+
+def _uid_to_user(uid):
+    try:
+        return pwd.getpwuid(int(uid)).pw_name
+    except (KeyError, ValueError):
+        return None
+
+
+APP_NAME = "mz0380"
+CARD_NAME = "Elgato 4K60 Pro MK.1"
+DRV_NAME = "mz0380"
+PCI_VENDOR = "0x12ab"
+PCI_DEVICE = "0x0371"
+FUNCTIONS_PER_CARD = 4
+SUBSYS_MAIN = "0x000b"
+
+
+def _sysread(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def module_loaded():
+    try:
+        with open("/proc/modules") as f:
+            return any(line.startswith(f"{DRV_NAME} ") for line in f)
+    except OSError:
+        return False
+
+
+def sudo_run(argv, timeout=120):
+    """Run argv elevated: pkexec (prompts via the desktop's polkit agent) when
+    available, else sudo -n with an interactive `sudo -v` fallback."""
+    cmd = elevate(argv)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    if (not _HAVE_PKEXEC and p.returncode != 0 and
+            "password" in ((p.stderr or "") + (p.stdout or "")).lower()):
+        if subprocess.run(["sudo", "-v"]).returncode != 0:
+            return False, "sudo authentication failed"
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+    out = ((p.stdout or "") + (p.stderr or "")).strip()
+    return p.returncode == 0, _strip_ansi(out)
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text):
+    return _ANSI_RE.sub("", text or "")
+
+
+def find_tool(name):
+    # realpath: works when launched through the capture-card-gui symlink too.
+    self_dir = os.path.dirname(os.path.realpath(__file__))
+    for p in (
+        os.path.join(self_dir, name),
+        f"/usr/local/bin/{name}",
+        f"/usr/lib/{DRV_NAME}/{name}",
+        f"/usr/bin/{name}",
+    ):
+        if os.path.isfile(p):
+            return p
+    return shutil.which(name)
+
+
+def find_cli():
+    return find_tool("mz0380-cli") or find_tool("mz0380-cli.sh")
+
+
+def is_atomic():
+    """Atomic / SteamOS installs rebuild the module at boot (--rebuild applies)."""
+    return (os.path.exists("/run/ostree-booted")
+            or os.path.isdir(f"/var/lib/{DRV_NAME}")
+            or os.path.isdir(f"/home/{DRV_NAME}"))
+
+
+# ------------------------------------------------------------------ card / IOMMU
+def detect_functions():
+    """All MK.1 PCI functions (the card shows up as four), sorted by address."""
+    funcs = []
+    for dev in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        if _sysread(os.path.join(dev, "vendor")) != PCI_VENDOR:
+            continue
+        if _sysread(os.path.join(dev, "device")) != PCI_DEVICE:
+            continue
+        drv = os.path.realpath(os.path.join(dev, "driver"))
+        funcs.append(dict(
+            path=dev,
+            bdf=os.path.basename(dev),
+            main=_sysread(os.path.join(dev, "subsystem_device")) == SUBSYS_MAIN,
+            bound=os.path.basename(drv) == DRV_NAME if os.path.exists(
+                os.path.join(dev, "driver")) else False,
+        ))
+    return funcs
+
+
+def main_function(funcs):
+    for f in funcs:
+        if f["main"]:
+            return f
+    return funcs[0] if funcs else None
+
+
+def iommu_type(funcs=None):
+    """DMA / DMA-FQ = translated (good), identity = passthrough, none = no IOMMU.
+    Without a card, report the most common type among all groups."""
+    funcs = detect_functions() if funcs is None else funcs
+    if funcs:
+        t = _sysread(os.path.join(funcs[0]["path"], "iommu_group", "type"))
+        return t or "none"
+    types = {}
+    for p in glob.glob("/sys/kernel/iommu_groups/*/type"):
+        t = _sysread(p)
+        if t:
+            types[t] = types.get(t, 0) + 1
+    if not types:
+        return "none"
+    return max(types.items(), key=lambda kv: kv[1])[0]
+
+
+def iommu_ok(t):
+    return t in ("DMA", "DMA-FQ")
+
+
+IOMMU_HINT = (
+    "The MK.1 needs an IOMMU with DMA translation (AMD-Vi / Intel VT-d).\n"
+    "Without it the card's firmware would write into real memory, so the\n"
+    "driver refuses to load.\n\n"
+    "  • Enable IOMMU / VT-d / AMD-Vi in the BIOS/UEFI settings.\n"
+    "  • Intel: add 'intel_iommu=on' to the kernel command line.\n"
+    "  • Remove 'iommu=pt', 'amd_iommu=off' or 'intel_iommu=off' if present.\n"
+    "  • Check after a reboot: cat /sys/kernel/iommu_groups/*/type\n"
+    "    (should show DMA or DMA-FQ)")
+
+
+# ------------------------------------------------------------------ CachyOS EAC kernel
+# linux-cachyos-eac only loads modules signed by CachyOS (Easy Anti-Cheat Linux
+# v2 checks the boot chain), so the driver can never load on it. Same check as
+# mz0380-cli and the installer.
+EAC_HINT = (
+    "You are running CachyOS's Easy Anti-Cheat kernel. It only loads kernel\n"
+    "modules signed by CachyOS, so the mz0380 driver cannot be built or loaded\n"
+    "on it: the capture card does not work while this kernel is booted.\n\n"
+    "To use the card, reboot and pick the regular linux-cachyos kernel in the\n"
+    "boot menu. Games that need Easy Anti-Cheat Linux v2 only run on the EAC\n"
+    "kernel, so you choose one or the other per boot.\n\n"
+    "Details: https://wiki.cachyos.org/configuration/easy_anti_cheat/")
+
+
+def eac_kernel():
+    """True on CachyOS's Easy Anti-Cheat kernel (e.g. 7.3.7-2-cachyos-eac)."""
+    return re.search(r"(^|-)eac(-|$)", os.uname().release) is not None
+
+
+def mz0380_video_nodes():
+    nodes = []
+    for v in glob.glob("/sys/class/video4linux/video*"):
+        drv = os.path.realpath(os.path.join(v, "device", "driver"))
+        if drv.endswith(f"/{DRV_NAME}"):
+            nodes.append(f"/dev/{os.path.basename(v)}")
+    return sorted(nodes)
+
+
+def mz0380_sound_cards():
+    """ALSA card numbers bound to mz0380 (the card's HDMI audio)."""
+    cards = []
+    for c in glob.glob("/sys/class/sound/card*"):
+        drv = os.path.realpath(os.path.join(c, "device", "driver"))
+        if drv.endswith(f"/{DRV_NAME}"):
+            num = os.path.basename(c)[len("card"):]
+            if num.isdigit():
+                cards.append(int(num))
+    return sorted(cards)
+
+
+def mz0380_sound_nodes():
+    nodes = []
+    for n in mz0380_sound_cards():
+        nodes += sorted(glob.glob(f"/dev/snd/pcmC{n}D*"))
+        nodes += sorted(glob.glob(f"/dev/snd/controlC{n}"))
+    return nodes
+
+
+def query_signal(dev):
+    """Return 'WxH @ fps' from the driver's DV timings, '' for no signal,
+    None when it cannot be queried (no v4l2-ctl / no permission)."""
+    if not dev or not shutil.which("v4l2-ctl"):
+        return None
+    try:
+        p = subprocess.run(["v4l2-ctl", "-d", dev, "--query-dv-timings"],
+                           capture_output=True, text=True, timeout=4)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = (p.stdout or "") + (p.stderr or "")
+    if p.returncode != 0:
+        if "link" in out.lower():  # ENOLINK: no signal
+            return ""
+        return None
+    w = re.search(r"Active width:\s*(\d+)", out)
+    h = re.search(r"Active height:\s*(\d+)", out)
+    fps = re.search(r"\(([\d.]+) frames per second\)", out)
+    if not (w and h):
+        return ""
+    s = f"{w.group(1)}x{h.group(1)}"
+    if fps:
+        s += f" @ {fps.group(1)}"
+    return s
+
+
+def signal_from_log(log_text):
+    """Fallback: last 'signal:' / 'signal changed' line of the kernel log."""
+    last = None
+    for line in (log_text or "").splitlines():
+        m = re.search(r"mz0380 .*signal: (\d+x\d+@\d+)", line)
+        if m:
+            last = m.group(1).replace("@", " @ ")
+        elif "signal changed" in line and "mz0380" in line:
+            last = ""
+    return last
+
+
+def firmware_from_log(log_text):
+    fw = None
+    for line in (log_text or "").splitlines():
+        m = re.search(r"mz0380 .*main function: firmware (\d+\.\d+)", line)
+        if m:
+            fw = m.group(1)
+    return fw
+
+
+# ------------------------------------------------------------------ module control
+def stop_pipewire_holders():
+    uids = []
+    try:
+        out = subprocess.check_output(["pgrep", "-x", "pipewire"], text=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return []
+    for pid in out.split():
+        try:
+            uids.append(os.stat(f"/proc/{pid}").st_uid)
+        except OSError:
+            pass
+    uniq = sorted(set(uids))
+    for uid in uniq:
+        target = _uid_to_user(uid) if _HAVE_PKEXEC else f"#{uid}"
+        if target is None:
+            continue
+        subprocess.run(
+            elevate(["bash", "-c",
+                     f"export XDG_RUNTIME_DIR=/run/user/{uid}; "
+                     f"export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus; "
+                     "systemctl --user stop pipewire.socket pipewire-pulse.socket "
+                     "pipewire.service pipewire-pulse.service wireplumber.service "
+                     "2>/dev/null || true"], user=target),
+            capture_output=True, timeout=30)
+    return uniq
+
+
+def start_pipewire(uids):
+    for uid in uids:
+        target = _uid_to_user(uid) if _HAVE_PKEXEC else f"#{uid}"
+        if target is None:
+            continue
+        subprocess.run(
+            elevate(["bash", "-c",
+                     f"export XDG_RUNTIME_DIR=/run/user/{uid}; "
+                     f"export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus; "
+                     "systemctl --user start pipewire.socket pipewire-pulse.socket"], user=target),
+            capture_output=True, timeout=30)
+
+
+def module_unload():
+    if not module_loaded():
+        return True, "Already unloaded"
+    ok, err = sudo_run(["rmmod", DRV_NAME], timeout=30)
+    if ok:
+        return True, "Driver unloaded"
+    # PipeWire keeps both the video node and the ALSA PCM open.
+    uids = stop_pipewire_holders()
+    nodes = mz0380_video_nodes() + mz0380_sound_nodes()
+    if nodes:
+        subprocess.run(elevate(["fuser", "-k", *nodes]),
+                       capture_output=True, timeout=15)
+    time.sleep(1)
+    ok, err = sudo_run(["rmmod", DRV_NAME], timeout=30)
+    if not ok:
+        time.sleep(2)
+        ok, err = sudo_run(["rmmod", DRV_NAME], timeout=30)
+    start_pipewire(uids)
+    if ok:
+        return True, "Driver unloaded"
+    return False, err or "Module still in use — close capture apps and retry"
+
+
+def module_load():
+    if module_loaded():
+        return True, "Already loaded"
+    if eac_kernel():
+        return False, EAC_HINT
+    funcs = detect_functions()
+    if funcs and not iommu_ok(iommu_type(funcs)):
+        return False, IOMMU_HINT
+    ok, err = sudo_run(["modprobe", DRV_NAME], timeout=60)
+    if module_loaded():
+        return True, "Driver loaded (the card initialises in ~2 s)"
+    return False, err or f"modprobe {DRV_NAME} failed"
+
+
+def module_restart():
+    ok, msg = module_unload()
+    if not ok and module_loaded():
+        return False, msg
+    time.sleep(0.8)
+    return module_load()
+
+
+# ------------------------------------------------------------------ versions / log
+VERSION_URL = "https://raw.githubusercontent.com/Nakildias/mz0380/main/version"
+
+
+def local_version():
+    for p in (f"/sys/module/{DRV_NAME}/version",
+              f"/var/lib/{DRV_NAME}/version",
+              f"/home/{DRV_NAME}/version"):
+        v = _sysread(p)
+        if v:
+            return v
+    for p in sorted(glob.glob(f"/usr/src/{DRV_NAME}-*/version")):
+        v = _sysread(p)
+        if v:
+            return v
+    return None
+
+
+def version_state(local, remote):
+    if not local or not remote:
+        return "unknown"
+    if local == remote:
+        return "current"
+    try:
+        p = subprocess.run(
+            ["bash", "-c",
+             "printf '%s\\n' \"$1\" \"$2\" | sort -V | head -1",
+             "_", local, remote],
+            capture_output=True, text=True, timeout=5)
+        first = (p.stdout or "").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if first == local:
+        return "behind"
+    return "ahead"
+
+
+def fetch_remote_version(timeout=8):
+    try:
+        import urllib.request
+        with urllib.request.urlopen(VERSION_URL, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace").strip()
+    except Exception:
+        return None
+
+
+def mz0380_dmesg_lines(max_lines=300, allow_sudo=False):
+    text = None
+    for argv in (
+        ["journalctl", "-k", "-b", "--no-pager", "-n", "800"],
+        ["dmesg", "-T"],
+        ["dmesg"],
+    ):
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        out = (p.stdout or "") + (p.stderr or "")
+        if p.returncode == 0 and out.strip():
+            text = out
+            break
+    if not text and allow_sudo:
+        ok, out = sudo_run(["dmesg", "-T"], timeout=10)
+        if not ok:
+            ok, out = sudo_run(["dmesg"], timeout=10)
+        text = out if ok else ""
+    if not text:
+        return f"(no kernel log access — try Reload, or: journalctl -k | grep {DRV_NAME})\n"
+    lines = [ln for ln in text.splitlines() if DRV_NAME in ln.lower()]
+    if not lines:
+        return f"(no {DRV_NAME} lines in kernel log yet)\n"
+    return "\n".join(lines[-max_lines:]) + "\n"
+
+
+# ------------------------------------------------------------------ preview
+def get_v4l2_video_size(dev):
+    if shutil.which("v4l2-ctl"):
+        try:
+            p = subprocess.run(["v4l2-ctl", "-d", dev, "--get-fmt-video"],
+                               capture_output=True, text=True, timeout=10)
+            if p.returncode == 0:
+                m = re.search(r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)", p.stdout or "")
+                if m:
+                    return int(m.group(1)), int(m.group(2))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return 1920, 1080
+
+
+def open_v4l2_preview_stream(dev):
+    """Launch a live preview. The MK.1 only delivers I420 (BT.709 limited)."""
+    w, h = get_v4l2_video_size(dev)
+    launchers = []
+    if shutil.which("gst-launch-1.0"):
+        launchers.append([
+            "gst-launch-1.0", "-e",
+            "v4l2src", f"device={dev}",
+            "!", f"video/x-raw,format=I420,width={w},height={h}",
+            "!", "queue", "max-size-buffers=2", "leaky=downstream",
+            "!", "videoconvert",
+            "!", "autovideosink", "sync=false",
+        ])
+    if shutil.which("ffplay"):
+        launchers.append([
+            "ffplay", "-hide_banner", "-loglevel", "error",
+            "-window_title", f"mz0380 preview ({dev})",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-framedrop", "-alwaysontop",
+            "-f", "v4l2", "-input_format", "yuv420p",
+            "-video_size", f"{w}x{h}",
+            "-i", dev,
+            "-vf", "setparams=colorspace=bt709:range=tv",
+        ])
+    if not launchers:
+        return False, ("No video preview tool found.\n"
+                       "Install ffmpeg (ffplay) or gstreamer (gst-launch-1.0).")
+    err = None
+    for cmd in launchers:
+        try:
+            subprocess.Popen(cmd, start_new_session=True,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             env=os.environ.copy())
+            return True, f"Preview → {dev}"
+        except OSError as e:
+            err = str(e)
+    return False, err or "Failed to launch preview"
+
+
+# ------------------------------------------------------------------ Qt
+def _import_qt():
+    try:
+        import PySide6.QtCore as C
+        import PySide6.QtWidgets as W
+        import PySide6.QtGui as G
+        return dict(C=C, W=W, G=G, Signal=C.Signal, binding="PySide6")
+    except ImportError:
+        import PyQt6.QtCore as C
+        import PyQt6.QtWidgets as W
+        import PyQt6.QtGui as G
+        return dict(C=C, W=W, G=G, Signal=C.pyqtSignal, binding="PyQt6")
+
+
+def gui_main():
+    try:
+        qt = _import_qt()
+    except ImportError:
+        sys.stderr.write(
+            "mz0380-gui needs PySide6 or PyQt6.\n"
+            "  Arch: sudo pacman -S pyside6\n")
+        return 3
+    return _run_gui(qt)
+
+
+def _run_gui(qt):
+    C, W, G = qt["C"], qt["W"], qt["G"]
+    Qt = C.Qt
+    Signal = qt["Signal"]
+
+    class Job(C.QObject):
+        done = Signal(bool, str)
+
+        def __init__(self, fn):
+            super().__init__()
+            self.fn = fn
+
+        def run(self):
+            try:
+                ok, msg = self.fn()
+            except Exception as e:
+                ok, msg = False, str(e)
+            self.done.emit(ok, msg or "")
+
+    class Main(W.QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle(f"mz0380 Driver Manager — {CARD_NAME}")
+            self.setMinimumSize(900, 560)
+            self.resize(1200, 720)
+            self._busy = False
+            self._thread = None
+            self._ver_state = "unknown"
+            self._local_ver = None
+            self._remote_ver = None
+            self._dmesg_text = ""
+            self._build()
+            self.refresh()
+            self._refresh_dmesg()
+            self._check_updates_async()
+            self._timer = C.QTimer(self)
+            self._timer.timeout.connect(self.refresh)
+            self._timer.start(1500)
+            self._dmesg_timer = C.QTimer(self)
+            self._dmesg_timer.timeout.connect(self._refresh_dmesg)
+            self._dmesg_timer.start(2000)
+
+        def _build(self):
+            central = W.QWidget()
+            self.setCentralWidget(central)
+            root = W.QVBoxLayout(central)
+            root.setContentsMargins(10, 10, 10, 6)
+            root.setSpacing(8)
+
+            head = W.QHBoxLayout()
+            self.card_label = W.QLabel("—")
+            fl = self.card_label.font()
+            fl.setBold(True)
+            fl.setPointSize(fl.pointSize() + 1)
+            self.card_label.setFont(fl)
+            head.addWidget(self.card_label, 1)
+            self.badge = W.QLabel("—")
+            head.addWidget(self.badge)
+            self.refresh_btn = W.QPushButton("Refresh")
+            self.refresh_btn.clicked.connect(self.refresh)
+            head.addWidget(self.refresh_btn)
+            root.addLayout(head)
+
+            # IOMMU warning banner
+            self.iommu_banner = W.QFrame()
+            self.iommu_banner.setFrameShape(W.QFrame.Shape.StyledPanel)
+            self.iommu_banner.hide()
+            ib = W.QHBoxLayout(self.iommu_banner)
+            ib.setContentsMargins(10, 6, 10, 6)
+            self.iommu_label = W.QLabel("")
+            self.iommu_label.setWordWrap(True)
+            ib.addWidget(self.iommu_label, 1)
+            self.iommu_help_btn = W.QPushButton("How to fix…")
+            self.iommu_help_btn.clicked.connect(
+                lambda: W.QMessageBox.information(self, "IOMMU", IOMMU_HINT))
+            ib.addWidget(self.iommu_help_btn)
+            root.addWidget(self.iommu_banner)
+
+            # CachyOS Easy Anti-Cheat kernel banner
+            self.eac_banner = W.QFrame()
+            self.eac_banner.setFrameShape(W.QFrame.Shape.StyledPanel)
+            self.eac_banner.hide()
+            eb = W.QHBoxLayout(self.eac_banner)
+            eb.setContentsMargins(10, 6, 10, 6)
+            self.eac_label = W.QLabel("")
+            self.eac_label.setWordWrap(True)
+            eb.addWidget(self.eac_label, 1)
+            self.eac_help_btn = W.QPushButton("Why?…")
+            self.eac_help_btn.clicked.connect(
+                lambda: W.QMessageBox.information(self, "Easy Anti-Cheat kernel", EAC_HINT))
+            eb.addWidget(self.eac_help_btn)
+            root.addWidget(self.eac_banner)
+
+            # Update / pre-release banner
+            self.ver_banner = W.QFrame()
+            self.ver_banner.setFrameShape(W.QFrame.Shape.StyledPanel)
+            self.ver_banner.hide()
+            vb = W.QHBoxLayout(self.ver_banner)
+            vb.setContentsMargins(10, 6, 10, 6)
+            self.ver_label = W.QLabel("")
+            self.ver_label.setWordWrap(True)
+            vb.addWidget(self.ver_label, 1)
+            self.update_btn = W.QPushButton("Update…")
+            self.update_btn.setToolTip("Pull latest source, rebuild, and reload")
+            self.update_btn.clicked.connect(self.do_update)
+            self.update_btn.hide()
+            vb.addWidget(self.update_btn)
+            root.addWidget(self.ver_banner)
+
+            panes = W.QHBoxLayout()
+            panes.setContentsMargins(0, 0, 0, 0)
+            panes.setSpacing(root.spacing())
+
+            sig = W.QGroupBox("Card")
+            sl = W.QFormLayout(sig)
+            sl.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+            sl.setHorizontalSpacing(16)
+            sl.setVerticalSpacing(10)
+            sl.setContentsMargins(12, 12, 12, 12)
+            self.st_signal = W.QLabel("—")
+            self.st_functions = W.QLabel("—")
+            self.st_iommu = W.QLabel("—")
+            self.st_firmware = W.QLabel("—")
+            self.st_video = W.QLabel("—")
+            self.st_audio = W.QLabel("—")
+            for lab in (self.st_signal, self.st_functions, self.st_iommu,
+                        self.st_firmware, self.st_video, self.st_audio):
+                lab.setWordWrap(True)
+                lab.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse)
+                f = lab.font()
+                f.setBold(True)
+                lab.setFont(f)
+            sl.addRow("Signal", self.st_signal)
+            sl.addRow("PCI functions", self.st_functions)
+            sl.addRow("IOMMU", self.st_iommu)
+            sl.addRow("Card firmware", self.st_firmware)
+            sl.addRow("Video node", self.st_video)
+            sl.addRow("Audio", self.st_audio)
+            panes.addWidget(sig, 3)
+
+            right = W.QWidget()
+            rl = W.QVBoxLayout(right)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(root.spacing())
+
+            mod = W.QGroupBox("Module")
+            ml = W.QHBoxLayout(mod)
+            self.load_btn = W.QPushButton("Load")
+            self.load_btn.setDefault(True)
+            self.load_btn.clicked.connect(self.do_load)
+            self.unload_btn = W.QPushButton("Unload")
+            self.unload_btn.clicked.connect(self.do_unload)
+            self.restart_btn = W.QPushButton("Restart")
+            self.restart_btn.clicked.connect(self.do_restart)
+            for b in (self.load_btn, self.unload_btn, self.restart_btn):
+                ml.addWidget(b, 1)
+            rl.addWidget(mod)
+
+            view = W.QGroupBox("Capture")
+            vl = W.QHBoxLayout(view)
+            self.preview_btn = W.QPushButton("Preview…")
+            self.preview_btn.setToolTip(
+                "Open a live V4L2 video stream (GStreamer / ffplay)")
+            self.preview_btn.clicked.connect(self.do_preview)
+            self.debug_btn = W.QPushButton("Toggle debug logging")
+            self.debug_btn.setToolTip(
+                "Verbose mz0380 messages in the kernel log (mz0380-cli --debug)")
+            self.debug_btn.clicked.connect(self.do_debug)
+            vl.addWidget(self.preview_btn, 1)
+            vl.addWidget(self.debug_btn, 1)
+            rl.addWidget(view)
+
+            tools = W.QGroupBox("Tools")
+            tl = W.QHBoxLayout(tools)
+            self.dump_btn = W.QPushButton("Dump")
+            self.dump_btn.setToolTip(
+                "Save a debug report to the Desktop for GitHub issues")
+            self.dump_btn.clicked.connect(self.do_dump)
+            self.rebuild_btn = W.QPushButton("Rebuild")
+            self.rebuild_btn.setToolTip(
+                "Rebuild the module for the running kernel (atomic / SteamOS installs)")
+            self.rebuild_btn.clicked.connect(self.do_rebuild)
+            self.rebuild_btn.setVisible(is_atomic())
+            self.remove_btn = W.QPushButton("Uninstall…")
+            self.remove_btn.clicked.connect(self.do_remove)
+            tl.addWidget(self.dump_btn, 1)
+            tl.addWidget(self.rebuild_btn, 1)
+            tl.addWidget(self.remove_btn, 1)
+            rl.addWidget(tools)
+
+            rl.addStretch(1)
+            panes.addWidget(right, 2)
+            root.addLayout(panes, 2)
+
+            logbox = W.QGroupBox("Kernel log (mz0380)")
+            ll = W.QVBoxLayout(logbox)
+            log_bar = W.QHBoxLayout()
+            self.dmesg_follow = W.QCheckBox("Auto-scroll")
+            self.dmesg_follow.setChecked(True)
+            log_bar.addWidget(self.dmesg_follow)
+            log_bar.addStretch(1)
+            self.dmesg_copy_btn = W.QPushButton("Copy")
+            self.dmesg_copy_btn.clicked.connect(self._copy_dmesg)
+            self.dmesg_refresh_btn = W.QPushButton("Reload")
+            self.dmesg_refresh_btn.clicked.connect(
+                lambda: self._refresh_dmesg(allow_sudo=True))
+            log_bar.addWidget(self.dmesg_copy_btn)
+            log_bar.addWidget(self.dmesg_refresh_btn)
+            ll.addLayout(log_bar)
+            self.dmesg_view = W.QPlainTextEdit()
+            self.dmesg_view.setReadOnly(True)
+            self.dmesg_view.setMaximumBlockCount(500)
+            mono = G.QFontDatabase.systemFont(
+                G.QFontDatabase.SystemFont.FixedFont)
+            self.dmesg_view.setFont(mono)
+            self.dmesg_view.setPlaceholderText("mz0380 kernel messages…")
+            ll.addWidget(self.dmesg_view, 1)
+            root.addWidget(logbox, 3)
+
+            self.status = self.statusBar()
+            self._toast("Ready")
+
+        def _toast(self, msg, ms=4000):
+            self.status.showMessage(msg, ms)
+
+        def _set_badge(self, text, kind):
+            tips = {
+                "ok": "HDMI signal is locked",
+                "warn": "Driver loaded but no usable signal",
+                "bad": "The driver cannot run on this system",
+                "idle": "Module not loaded",
+            }
+            self.badge.setText(f"<b>{text}</b>")
+            self.badge.setToolTip(tips.get(kind, ""))
+
+        def refresh(self):
+            if self._busy:
+                return
+            funcs = detect_functions()
+            loaded = module_loaded()
+            ver = _sysread(f"/sys/module/{DRV_NAME}/version") if loaded else None
+            itype = iommu_type(funcs)
+            nodes = mz0380_video_nodes() if loaded else []
+            snd = mz0380_sound_cards() if loaded else []
+
+            mainf = main_function(funcs)
+            if mainf:
+                self.card_label.setText(
+                    f"{CARD_NAME}  ({mainf['bdf']})"
+                    + (f"  ·  driver {ver}" if ver else ""))
+            elif loaded:
+                self.card_label.setText(f"mz0380  ·  driver {ver or '?'}  ·  no card found")
+            else:
+                self.card_label.setText(f"No {CARD_NAME} found")
+
+            sig = None
+            if nodes:
+                sig = query_signal(nodes[0])
+                if sig is None:
+                    sig = signal_from_log(self._dmesg_text)
+
+            if funcs and not iommu_ok(itype):
+                self._set_badge("IOMMU off", "bad")
+            elif not loaded:
+                self._set_badge("Unloaded", "idle")
+            elif not nodes:
+                self._set_badge("Initialising…", "warn")
+            elif sig:
+                self._set_badge("Signal locked", "ok")
+            else:
+                self._set_badge("No signal", "warn")
+
+            eac = eac_kernel()
+            if eac:
+                self.eac_label.setText(
+                    f"<b>CachyOS Easy Anti-Cheat kernel</b> ({os.uname().release}): "
+                    "the capture card cannot work on this kernel. "
+                    "Boot the regular linux-cachyos kernel to capture.")
+                self.eac_banner.show()
+            else:
+                self.eac_banner.hide()
+
+            if funcs and not iommu_ok(itype) and not eac:
+                self.iommu_label.setText(
+                    f"<b>IOMMU DMA translation is not active</b> (type: {itype}). "
+                    "The driver refuses to load without it.")
+                self.iommu_banner.show()
+            else:
+                self.iommu_banner.hide()
+
+            self.st_signal.setText(sig if sig else ("No signal" if nodes else "—"))
+            bound = sum(1 for f in funcs if f["bound"])
+            if funcs:
+                self.st_functions.setText(
+                    f"{len(funcs)}/{FUNCTIONS_PER_CARD} found, {bound} bound")
+            else:
+                self.st_functions.setText("none (no 12ab:0371 device)")
+            self.st_iommu.setText(
+                f"{itype} ({'ok' if iommu_ok(itype) else 'not usable'})")
+            self.st_firmware.setText(firmware_from_log(self._dmesg_text) or "—")
+            self.st_video.setText(", ".join(nodes) or "—")
+            self.st_audio.setText(
+                ", ".join(f"hw:{n},0" for n in snd) or "—")
+
+            # On the EAC kernel loading can never work (the CLI refuses too).
+            self.load_btn.setEnabled(not loaded and not self._busy and not eac)
+            self.unload_btn.setEnabled(loaded and not self._busy)
+            self.restart_btn.setEnabled(not self._busy and not eac)
+            self.dump_btn.setEnabled(not self._busy)
+            self.update_btn.setEnabled(not self._busy and not eac)
+            self.rebuild_btn.setEnabled(not self._busy and not eac)
+            self.remove_btn.setEnabled(not self._busy)
+            self.preview_btn.setEnabled(bool(nodes) and not self._busy)
+            self.debug_btn.setEnabled(loaded and not self._busy)
+
+        def _apply_version_banner(self):
+            state = self._ver_state
+            local = self._local_ver or "?"
+            remote = self._remote_ver or "?"
+            if state == "behind":
+                self.ver_label.setText(
+                    f"<b>Update available</b> — installed "
+                    f"<b>{local}</b>, latest <b>{remote}</b>. "
+                    f"Run Update to pull, rebuild, and reload.")
+                self.update_btn.show()
+                self.ver_banner.show()
+            elif state == "ahead":
+                self.ver_label.setText(
+                    f"<b>Pre-release</b> — installed <b>{local}</b> is newer "
+                    f"than published <b>{remote}</b>. No update needed.")
+                self.update_btn.hide()
+                self.ver_banner.show()
+            else:
+                self.ver_banner.hide()
+                self.update_btn.hide()
+
+        def _check_updates_async(self):
+            if getattr(self, "_ver_busy", False):
+                return
+            self._ver_busy = True
+
+            class VerJob(C.QObject):
+                done = Signal(str, object, object)
+
+                def run(self_inner):
+                    local = local_version()
+                    remote = fetch_remote_version()
+                    state = version_state(local, remote)
+                    self_inner.done.emit(state, local, remote)
+
+            self._ver_thread = C.QThread(self)
+            self._ver_worker = VerJob()
+            self._ver_worker.moveToThread(self._ver_thread)
+            self._ver_thread.started.connect(self._ver_worker.run)
+
+            def _done(state, local, remote):
+                self._ver_busy = False
+                self._ver_state = state
+                self._local_ver = local
+                self._remote_ver = remote
+                self._apply_version_banner()
+
+            self._ver_worker.done.connect(_done)
+            self._ver_worker.done.connect(self._ver_thread.quit)
+            self._ver_thread.finished.connect(self._ver_worker.deleteLater)
+            self._ver_thread.start()
+
+        def _refresh_dmesg(self, allow_sudo=False):
+            try:
+                text = mz0380_dmesg_lines(allow_sudo=allow_sudo)
+            except Exception as e:
+                text = f"(failed to read kernel log: {e})\n"
+            if text == self._dmesg_text:
+                return
+            self._dmesg_text = text
+            bar = self.dmesg_view.verticalScrollBar()
+            at_bottom = bar.value() >= bar.maximum() - 4
+            self.dmesg_view.setPlainText(text.rstrip("\n"))
+            if self.dmesg_follow.isChecked() or at_bottom:
+                bar.setValue(bar.maximum())
+
+        def _copy_dmesg(self):
+            self.dmesg_view.selectAll()
+            self.dmesg_view.copy()
+            cursor = self.dmesg_view.textCursor()
+            cursor.clearSelection()
+            self.dmesg_view.setTextCursor(cursor)
+            self._toast("Kernel log copied")
+
+        def _job(self, fn, busy_msg="Working…"):
+            if self._busy:
+                return
+            self._busy = True
+            self._toast(busy_msg, 0)
+            self.refresh()
+            self._prog = W.QProgressDialog(busy_msg, None, 0, 0, self)
+            self._prog.setWindowTitle("mz0380")
+            self._prog.setCancelButton(None)
+            self._prog.setMinimumDuration(400)
+            self._prog.show()
+            self._thread = C.QThread(self)
+            self._worker = Job(fn)
+            self._worker.moveToThread(self._thread)
+            self._thread.started.connect(self._worker.run)
+            self._worker.done.connect(self._job_done)
+            self._worker.done.connect(self._thread.quit)
+            self._thread.finished.connect(self._worker.deleteLater)
+            self._thread.start()
+
+        def _job_done(self, ok, msg):
+            if getattr(self, "_prog", None):
+                self._prog.close()
+                self._prog = None
+            self._busy = False
+            self.refresh()
+            self._refresh_dmesg(allow_sudo=True)
+            self._check_updates_async()
+            if ok:
+                self._toast(msg or "Done")
+            else:
+                W.QMessageBox.warning(self, "mz0380", msg or "Failed")
+                self._toast("Failed")
+
+        def _cli_job(self, args, busy_msg, ok_msg, fail_msg, timeout=120):
+            cli = find_cli()
+            if not cli:
+                W.QMessageBox.warning(self, "mz0380", "mz0380-cli not found")
+                return
+
+            def work():
+                ok, out = sudo_run([cli, *args], timeout=timeout)
+                if ok:
+                    return True, ok_msg
+                return False, out or fail_msg
+
+            self._job(work, busy_msg)
+
+        def do_load(self):
+            self._job(module_load, "Loading driver…")
+
+        def do_unload(self):
+            self._job(module_unload, "Unloading driver…")
+
+        def do_restart(self):
+            self._job(module_restart, "Restarting driver…")
+
+        def do_debug(self):
+            self._cli_job(["--debug"], "Toggling debug logging…",
+                          "Debug logging toggled", "Debug toggle failed", timeout=30)
+
+        def do_preview(self):
+            nodes = mz0380_video_nodes()
+            if not nodes:
+                W.QMessageBox.warning(
+                    self, "mz0380",
+                    "No mz0380 /dev/video* node — load the driver first")
+                return
+            ok, msg = open_v4l2_preview_stream(nodes[0])
+            if ok:
+                self._toast(msg)
+            else:
+                W.QMessageBox.warning(self, "mz0380", msg)
+
+        def do_update(self):
+            r = W.QMessageBox.question(
+                self, "Update driver?",
+                "This pulls the latest source, rebuilds the module, and "
+                "reloads it. Capture apps may be interrupted.\n\nContinue?",
+                W.QMessageBox.StandardButton.Yes |
+                W.QMessageBox.StandardButton.No,
+                W.QMessageBox.StandardButton.No)
+            if r != W.QMessageBox.StandardButton.Yes:
+                return
+            self._cli_job(["--update"], "Updating driver…",
+                          "Driver updated", "Update failed", timeout=900)
+
+        def do_rebuild(self):
+            self._cli_job(["--rebuild"], "Rebuilding module…",
+                          "Module rebuilt", "Rebuild failed", timeout=900)
+
+        def do_dump(self):
+            self._cli_job(["--dump"], "Collecting debug dump…",
+                          "Debug dump saved to your Desktop", "Dump failed",
+                          timeout=90)
+
+        def do_remove(self):
+            r = W.QMessageBox.warning(
+                self, "Uninstall driver?",
+                "This removes the mz0380 driver, CLI and GUI from the system.\n\n"
+                "Continue?",
+                W.QMessageBox.StandardButton.Yes |
+                W.QMessageBox.StandardButton.No,
+                W.QMessageBox.StandardButton.No)
+            if r != W.QMessageBox.StandardButton.Yes:
+                return
+            cli = find_cli()
+            if not cli:
+                W.QMessageBox.warning(self, "mz0380", "mz0380-cli not found")
+                return
+
+            def work():
+                return sudo_run([cli, "--remove"], timeout=300)
+
+            self._job(work, "Uninstalling…")
+
+    app = W.QApplication(sys.argv)
+    app.setApplicationName("mz0380")
+    # Do not force Fusion or a stylesheet — follow the desktop Qt theme.
+    win = Main()
+    win.show()
+    return app.exec()
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("-h", "--help"):
+        print(f"{APP_NAME} driver GUI ({CARD_NAME})\n"
+              "  mz0380-cli --gui   (also: capture-card-gui)")
+        return 0
+    if argv and argv[0] in ("-v", "--version"):
+        print(local_version() or "unknown")
+        return 0
+    return gui_main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

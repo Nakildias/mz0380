@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = mz0380-dkms-git
+
+[Action]
+Description = Ensure mz0380 DKMS module is installed
+When = PostTransaction
+Exec = /usr/lib/mz0380/mz0380-dkms-ensure.sh

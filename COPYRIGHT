@@ -1,0 +1,48 @@
+mz0380 — Linux driver for the Elgato 4K60 Pro MK.1 capture card
+================================================================
+
+This project is free software. The kernel module is licensed under the GNU
+General Public License version 2 only (GPL-2.0-only). See the LICENSE file
+for the full text.
+
+
+Original driver
+---------------
+  Copyright (c) 2026 Vijabei <https://github.com/Vijabei>
+
+  Reverse-engineered driver for the YUAN MZ0380-based Elgato 4K60 Pro MK.1
+  (PCI 12ab:0371). Protocol worked out from VFIO traces of the vendor
+  Windows driver and tests on real hardware.
+  https://github.com/Vijabei/elgato-4k60pro-mk1-linux
+
+This fork
+---------
+  Copyright (c) 2026 Nakildias <nakildiaspro@gmail.com>
+  https://github.com/Nakildias/mz0380
+
+  Hard fork maintained alongside the sc0710 driver
+  (https://github.com/Nakildias/sc0710), with the same installer, CLI and
+  packaging.
+
+
+File-level attribution
+----------------------
+
+Kernel module (lib/*.c)
+  Written by Vijabei. The original copyright notice is kept in the source
+  file. Modifications in this fork are marked with:
+
+    Modifications Copyright (c) 2026 Nakildias <nakildiaspro@gmail.com>
+
+Audio profile and udev rule (config/*)
+  Written by Vijabei.
+
+Installer and tooling (scripts/*, aur/*, nix/*)
+  Adapted from the sc0710 project for this driver.
+
+    Copyright (c) 2025-2026 Nakildias <nakildiaspro@gmail.com>
+
+
+Note
+----
+  This driver is not affiliated with or endorsed by Elgato, Corsair, or YUAN.
